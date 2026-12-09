@@ -695,3 +695,609 @@ def cache_chapter(
         conn.execute(
             """
             INSERT INTO chapters(novel_id, chapter_no, chapter_
+            def cache_chapter(
+    novel_id: str,
+    chapter_no: int,
+    chapter_id: str,
+    title: str,
+    file_path: Path,
+):
+    conn = local_db()
+    try:
+        conn.execute(
+            """
+            INSERT INTO chapters(novel_id, chapter_no, chapter_id, title, xhtml_path)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(novel_id, chapter_no)
+            DO UPDATE SET
+                chapter_id=excluded.chapter_id,
+                title=excluded.title,
+                xhtml_path=excluded.xhtml_path,
+                downloaded_at=CURRENT_TIMESTAMP;
+            """,
+            (novel_id, chapter_no, chapter_id, title, str(file_path)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def save_task_cache(task_id: int, novel_id: str, epub_path: Path, display_title: str):
+    conn = local_db()
+    try:
+        conn.execute(
+            """
+            INSERT INTO task_cache(task_id, novel_id, epub_path, display_title)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(task_id)
+            DO UPDATE SET
+                novel_id=excluded.novel_id,
+                epub_path=excluded.epub_path,
+                display_title=excluded.display_title,
+                updated_at=CURRENT_TIMESTAMP;
+            """,
+            (task_id, novel_id, str(epub_path), display_title),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def atomic_write_text(path: Path, content: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(content, encoding="utf-8")
+    temp.replace(path)
+
+
+def atomic_write_bytes(path: Path, content: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_bytes(content)
+    temp.replace(path)
+
+
+# ---------------------------------------------------------------------------
+# Visible local Chrome browser
+# ---------------------------------------------------------------------------
+
+class WtrBrowser:
+    """
+    Headed Chrome via SeleniumBase UC Mode.
+    Uses a dedicated profile (not your daily Chrome profile).
+    Log into WTR-Lab once in the window that opens. Session is reused.
+    """
+
+    def __init__(self):
+        self.driver = None
+        self.on_status = None
+        self._spawn()
+
+    def _spawn(self):
+        self.driver = Driver(
+            uc=True,
+            headed=True,
+            user_data_dir=str(CHROME_PROFILE_DIR),
+        )
+        self.driver.set_page_load_timeout(180)
+        self.driver.set_script_timeout(180)
+
+    def close(self):
+        try:
+            if self.driver:
+                self.driver.quit()
+        except Exception:
+            pass
+        self.driver = None
+
+    def recreate(self, reason: str = ""):
+        print(f"[BROWSER] Recreating Chrome. {reason}".strip())
+        self.close()
+        time.sleep(2)
+        self._spawn()
+        try:
+            self.open("https://wtr-lab.com/")
+        except Exception as error:
+            print(f"[BROWSER] Reopen after recreate failed: {error}")
+
+    def is_alive(self) -> bool:
+        try:
+            return bool(self.driver and self.driver.current_window_handle)
+        except Exception:
+            return False
+
+    def _notify(self, kind: str, detail: str = ""):
+        callback = self.on_status
+        if callback:
+            try:
+                callback(kind, detail)
+            except Exception:
+                pass
+
+    def open(self, url: str):
+        self.driver.uc_open_with_reconnect(url, 4)
+        self._try_solve_turnstile()
+
+    def html(self) -> str:
+        return self.driver.get_page_source()
+
+    def fetch_json(
+        self,
+        url: str,
+        method: str = "GET",
+        payload: Optional[dict] = None,
+    ) -> tuple[int, Any]:
+        try:
+            result = self.driver.execute_async_script(
+                """
+                const url = arguments[0];
+                const method = arguments[1];
+                const payload = arguments[2];
+                const done = arguments[arguments.length - 1];
+                (async () => {
+                    try {
+                        const options = {
+                            method,
+                            credentials: "include",
+                            headers: {"Content-Type": "application/json;charset=UTF-8"}
+                        };
+                        if (payload !== null) {
+                            options.body = JSON.stringify(payload);
+                        }
+                        const response = await fetch(url, options);
+                        const text = await response.text();
+                        let parsed = null;
+                        try { parsed = JSON.parse(text); }
+                        catch (_) { parsed = {raw_text: text}; }
+                        done({status: response.status, body: parsed});
+                    } catch (error) {
+                        done({status: 0, body: {error: String(error)}});
+                    }
+                })();
+                """,
+                url,
+                method,
+                payload,
+            )
+        except Exception as error:
+            if is_dead_session(error):
+                raise DeadBrowser(str(error)) from error
+            print(f"[FETCH_JSON] {type(error).__name__}: {error}")
+            return 0, {"error": str(error), "timeout": True}
+
+        if not result:
+            return 0, {"error": "empty script result", "timeout": True}
+        return int(result["status"]), result["body"]
+
+    def _cdp(self, command: str, params: Optional[dict] = None) -> Any:
+        params = params or {}
+        for target in (self.driver, getattr(self.driver, "driver", None)):
+            if target is None:
+                continue
+            fn = getattr(target, "execute_cdp_cmd", None)
+            if fn:
+                return fn(command, params)
+        raise RuntimeError("Chrome DevTools protocol is not available")
+
+    def _absolute_url(self, url: str) -> str:
+        url = (url or "").strip()
+        if not url:
+            return ""
+        if url.startswith("//"):
+            return "https:" + url
+        if url.startswith("/"):
+            return "https://wtr-lab.com" + url
+        return url
+
+    def fetch_bytes(self, url: str) -> Optional[bytes]:
+        """
+        Download binary data (covers, chapter images).
+
+        In-page fetch() cannot read img.wtr-lab.com: the CDN 307s through
+        /api/v2/img and the final response has no CORS headers. Chrome also
+        content-negotiates AVIF, which Telegram cannot send. Prefer a plain
+        HTTP GET with Accept: image/jpeg, then CDP, then in-page fetch.
+        """
+        url = self._absolute_url(url)
+        if not url:
+            return None
+
+        for label, loader in (
+            ("http", self._fetch_bytes_http),
+            ("cdp", self._fetch_bytes_cdp),
+            ("page", self._fetch_bytes_page),
+        ):
+            try:
+                data = loader(url)
+            except DeadBrowser:
+                raise
+            except Exception as error:
+                print(f"[FETCH_BYTES {label}] {type(error).__name__}: {error}")
+                continue
+            if data and sniff_image_suffix(data):
+                return data
+            if data:
+                print(
+                    f"[FETCH_BYTES {label}] not an image "
+                    f"({len(data)} bytes) from {url}"
+                )
+        return None
+
+    def _fetch_bytes_cdp(self, url: str) -> Optional[bytes]:
+        try:
+            try:
+                tree = self._cdp("Page.getFrameTree", {})
+                frame_id = tree["frameTree"]["frame"]["id"]
+            except Exception:
+                frame_id = None
+
+            params: dict[str, Any] = {
+                "url": url,
+                "options": {"disableCache": False, "includeCredentials": True},
+            }
+            if frame_id:
+                params["frameId"] = frame_id
+
+            result = self._cdp("Network.loadNetworkResource", params)
+            resource = (result or {}).get("resource") or {}
+            if not resource.get("success"):
+                print(
+                    f"[FETCH_BYTES CDP] fail status={resource.get('httpStatusCode')} "
+                    f"err={resource.get('netErrorName')} {url}"
+                )
+                return None
+
+            handle = resource.get("stream")
+            if not handle:
+                return None
+
+            chunks: list[bytes] = []
+            try:
+                while True:
+                    part = self._cdp("IO.read", {"handle": handle, "size": 262144})
+                    payload = part.get("data") or ""
+                    if part.get("base64Encoded"):
+                        chunks.append(base64.b64decode(payload))
+                    elif isinstance(payload, bytes):
+                        chunks.append(payload)
+                    else:
+                        chunks.append(payload.encode("latin-1", errors="replace"))
+                    if part.get("eof"):
+                        break
+            finally:
+                try:
+                    self._cdp("IO.close", {"handle": handle})
+                except Exception:
+                    pass
+
+            blob = b"".join(chunks)
+            return blob or None
+        except Exception as error:
+            if is_dead_session(error):
+                raise DeadBrowser(str(error)) from error
+            print(f"[FETCH_BYTES CDP] {type(error).__name__}: {error}")
+            return None
+
+    def _fetch_bytes_http(self, url: str) -> Optional[bytes]:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://wtr-lab.com/",
+            "Accept": "image/jpeg,image/png,image/webp;q=0.4,*/*;q=0.1",
+        }
+        try:
+            ua = self.driver.execute_script("return navigator.userAgent")
+            if ua:
+                headers["User-Agent"] = ua
+            cookies = self.driver.get_cookies() or []
+            cookie_header = "; ".join(
+                f"{item['name']}={item['value']}"
+                for item in cookies
+                if item.get("name")
+            )
+            if cookie_header:
+                headers["Cookie"] = cookie_header
+        except Exception:
+            pass
+
+        request = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                data = response.read()
+                content_type = str(response.headers.get("Content-Type") or "")
+        except urllib.error.HTTPError as error:
+            print(f"[FETCH_BYTES HTTP] HTTP {error.code} for {url}")
+            return None
+        except Exception as error:
+            print(f"[FETCH_BYTES HTTP] {type(error).__name__}: {error}")
+            return None
+
+        if not data:
+            return None
+        if "text/html" in content_type.lower() and not sniff_image_suffix(data):
+            print(f"[FETCH_BYTES HTTP] HTML instead of image for {url}")
+            return None
+        return data
+
+    def _fetch_bytes_page(self, url: str) -> Optional[bytes]:
+        try:
+            result = self.driver.execute_async_script(
+                """
+                const url = arguments[0];
+                const done = arguments[arguments.length - 1];
+                (async () => {
+                    try {
+                        const response = await fetch(url, {credentials: "include"});
+                        if (!response.ok) { done(null); return; }
+                        const buffer = await response.arrayBuffer();
+                        const bytes = new Uint8Array(buffer);
+                        const chunk = 0x8000;
+                        let binary = "";
+                        for (let i = 0; i < bytes.length; i += chunk) {
+                            binary += String.fromCharCode.apply(
+                                null,
+                                bytes.subarray(i, i + chunk)
+                            );
+                        }
+                        done(btoa(binary));
+                    } catch (_) {
+                        done(null);
+                    }
+                })();
+                """,
+                url,
+            )
+        except Exception as error:
+            if is_dead_session(error):
+                raise DeadBrowser(str(error)) from error
+            print(f"[FETCH_BYTES PAGE] {type(error).__name__}: {error}")
+            return None
+        return base64.b64decode(result) if result else None
+
+    def _try_solve_turnstile(self) -> bool:
+        try:
+            title = (self.driver.get_title() or "").lower()
+            source = (self.driver.get_page_source() or "").lower()
+            looks_blocked = (
+                "cloudflare" in title
+                or "just a moment" in title
+                or "turnstile" in source
+                or "cf-challenge" in source
+                or "verify you are human" in source
+            )
+            if not looks_blocked:
+                return True
+            print("[TURNSTILE] Challenge detected. Trying UC auto-click...")
+            self._notify("turnstile", "Opening the chapter page and running UC auto-solve.")
+            self.driver.uc_gui_click_captcha()
+            time.sleep(3)
+            return True
+        except Exception as error:
+            if is_dead_session(error):
+                raise DeadBrowser(str(error)) from error
+            print(f"[TURNSTILE] Auto-click failed: {error}")
+            return False
+
+    def wait_for_manual_access(self, novel_url: str, reason: str):
+        if self._try_solve_turnstile():
+            title = (self.driver.get_title() or "").lower()
+            if "cloudflare" not in title and "just a moment" not in title:
+                return
+        self._notify(
+            "turnstile_
+                    input("Press Enter only after WTR-Lab works normally in Chrome: ")
+
+# ---------------------------------------------------------------------------
+# WTR-Lab WebToEpub-style parser
+# ---------------------------------------------------------------------------
+
+AES_KEY = b"IJAFUUxjM25hyzL2AZrn0wl7cESED6Ru"
+
+
+@dataclass
+class ChapterInfo:
+    order: int
+    chapter_id: str
+    serie_id: str
+    title: str
+
+
+@dataclass
+class NovelInfo:
+    novel_id: str
+    source_url: str
+    title: str
+    author: str
+    synopsis: str
+    cover_url: str
+    language: str
+    slug: str
+    chapters: list[ChapterInfo]
+    story_terms: dict[str, str]
+    user_terms: list[tuple[str, str]]
+    status_label: str = "Unknown"
+    unlock_count: int = 0
+    chapter_count: int = 0
+    raw_title: str = ""
+
+
+def nested(data: Any, *keys: str, default=None):
+    current = data
+    for key in keys:
+        if not isinstance(current, dict):
+            return default
+        current = current.get(key)
+    return default if current is None else current
+
+
+def first_nonempty(*values: Any) -> str:
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def pick_english(*values: Any) -> str:
+    texts = [str(v).strip() for v in values if str(v or "").strip()]
+    for t in texts:
+        if not looks_mostly_cjk(t):
+            return t
+    return texts[0] if texts else ""
+
+
+def decrypt_body(encrypted: Any) -> list[str]:
+    if isinstance(encrypted, list):
+        return [str(x) for x in encrypted]
+    if not isinstance(encrypted, str):
+        raise WtrError("Unknown chapter body type")
+    is_array = encrypted.startswith("arr:")
+    if is_array:
+        encrypted = encrypted[4:]
+    elif encrypted.startswith("str:"):
+        encrypted = encrypted[4:]
+    else:
+        raise WtrError("Unknown encrypted chapter-body format")
+    parts = encrypted.split(":")
+    if len(parts) != 3:
+        raise WtrError("Invalid encrypted chapter-body format")
+    iv_b64, tag_b64, ciphertext_b64 = parts
+    iv = base64.b64decode(iv_b64)
+    tag = base64.b64decode(tag_b64)
+    ciphertext = base64.b64decode(ciphertext_b64)
+    plaintext = AESGCM(AES_KEY).decrypt(iv, ciphertext + tag, None).decode("utf-8")
+    decoded = json.loads(plaintext) if is_array else plaintext
+    return [str(x) for x in decoded] if isinstance(decoded, list) else [str(decoded)]
+
+
+def term_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        for item in value:
+            t = term_text(item)
+            if t:
+                return t
+        return ""
+    if isinstance(value, dict):
+        for k in ("en", "to", "replacement", "text", "value", "title"):
+            if k in value:
+                t = term_text(value[k])
+                if t:
+                    return t
+        return ""
+    return str(value).strip()
+
+
+def make_story_terms(payload: Any) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            payload = {}
+    for glossary in (payload or {}).get("glossaries", []) or []:
+        for term in nested(glossary, "data", "terms", default=[]) or []:
+            if isinstance(term, dict):
+                replacement = term_text(
+                    term.get("en") or term.get("to") or term.get("replacement")
+                )
+                original = term_text(
+                    term.get("zh") or term.get("from") or term.get("original")
+                )
+            elif isinstance(term, list) and len(term) >= 2:
+                replacement = term_text(term[0])
+                original = term_text(term[1])
+            else:
+                continue
+            if replacement and original:
+                result[original] = replacement
+    return result
+
+
+def make_user_terms(payload: Any, serie_id: str) -> list[tuple[str, str]]:
+    output: list[tuple[str, str]] = []
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            payload = {}
+    terms = nested(payload, "config", "terms", default=[]) or []
+    for item in terms:
+        if not isinstance(item, list) or len(item) < 3:
+            continue
+        applies_to = item[4] if len(item) > 4 else None
+        if applies_to is not None and serie_id not in applies_to:
+            continue
+        replacement = term_text(item[1])
+        originals = term_text(item[2]).split("|")
+        for orig in originals:
+            orig = orig.strip()
+            if orig and replacement:
+                output.append((orig, replacement))
+    return output
+
+
+_GLOSSARY_OPEN = r"(?:※|â€»|&#8251;|&#x203[bB];)"
+_GLOSSARY_CLOSE = r"(?:⛬|〓|〘|〙|â›¬|ã€“|ã€˜|&#x26[eE][cC];|&#3013;)"
+_GLOSSARY_GAP = r"[\s\u200b\u200c\u200d\ufeff]*"
+PLACEHOLDER_RE = re.compile(
+    _GLOSSARY_OPEN + _GLOSSARY_GAP + r"(\d+)" + _GLOSSARY_GAP + _GLOSSARY_CLOSE
+)
+BARE_PLACEHOLDER_RE = re.compile(
+    _GLOSSARY_OPEN + _GLOSSARY_GAP + r"(\d+)(?!\d)"
+)
+
+
+def xhtml_has_unresolved_placeholders(text: str) -> bool:
+    return bool(text and PLACEHOLDER_RE.search(text))
+
+
+def prepare_chapter_terms(
+    terms: Any,
+    story_terms: dict[str, str],
+    user_terms: list[tuple[str, str]],
+) -> list[str]:
+    if isinstance(terms, str):
+        try:
+            terms = json.loads(terms)
+        except Exception:
+            terms = []
+    if isinstance(terms, dict):
+        num_keys = [int(k) for k in terms if str(k).isdigit()]
+        if num_keys:
+            terms = [terms.get(i, terms.get(str(i))) for i in range(max(num_keys) + 1)]
+        else:
+            terms = list(terms.values())
+    if not isinstance(terms, list):
+        terms = []
+
+    prepared: list[str] = []
+    for item in terms:
+        replacement = ""
+        original = ""
+        if isinstance(item, list) and item:
+            replacement = term_text(item[0])
+            original = term_text(item[1]) if len(item) > 1 else ""
+        elif isinstance(item, dict):
+            replacement = term_text(
+                item.get("en")
+                or item.get("to")
+                or item.get("replacement")
+                or item.get("0")
+            )
+            original = term_text(
+                item.get("zh")
+                or item.get("from")
+                or item.get("original")
+                or item.get("1")
+            )
+        else:
+            replacement = term_text(item)
+
+        if original and original in story_terms:
+            replacement = story_terms
+    
